@@ -4,6 +4,37 @@
   
   
   <entry>
+    <title>数据库与中间件峰值分析：只能控制调用方时怎么办</title>
+    <link href="/2026/12/11/20261211-%E6%95%B0%E6%8D%AE%E5%BA%93%E4%B8%8E%E4%B8%AD%E9%97%B4%E4%BB%B6%E5%B3%B0%E5%80%BC%E5%88%86%E6%9E%90/"/>
+    <url>/2026/12/11/20261211-%E6%95%B0%E6%8D%AE%E5%BA%93%E4%B8%8E%E4%B8%AD%E9%97%B4%E4%BB%B6%E5%B3%B0%E5%80%BC%E5%88%86%E6%9E%90/</url>
+    
+    <content type="html"><![CDATA[<div style="font-size: 0.9em; color: #8a8a8a; line-height: 1.7;"><p><strong>创作透明度：</strong> 🖋️ 人工创作（完全作者撰写） | ✨ AI润色（作者撰写，AI优化语言） | 🤖 AI辅助（作者主导，AI提供内容&#x2F;结构建议） | 🛠️ AI+人工（AI生成初稿，作者修改完善） | 🧠 全AI生成（内容完全由AI生成）</p><p><strong>本文标注：🧠 全AI生成</strong></p></div><h2 id="背景与前提"><a href="#背景与前提" class="headerlink" title="背景与前提"></a>背景与前提</h2><p>被打满的是<strong>数据库或中间件</strong>（如 MongoDB、Redis、MQ、ES），它们不是我们自己的业务服务：</p><ul><li>无法通过阅读它的代码来优化；</li><li>只能<strong>控制上游调用方的调用方式与速率</strong>。</li></ul><p>所以分析的核心问题是：<strong>谁、在什么时间、通过哪条路径、以多大的放大倍数打进来</strong>。</p><p>典型触发场景：MongoDB CPU 峰值超过 80%，触发告警。</p><h2 id="整体流程"><a href="#整体流程" class="headerlink" title="整体流程"></a>整体流程</h2><p><img src="/img/20261211-peak-01-flow.png" alt="整体流程"></p><h2 id="1-还原现场"><a href="#1-还原现场" class="headerlink" title="1. 还原现场"></a>1. 还原现场</h2><p>通过 Grafana 抓取中间件监控，确认：</p><ul><li>峰值的<strong>起止时间、峰值大小、持续时长</strong>；</li><li>是否<strong>周期性</strong>出现（周期性通常指向定时任务）；</li><li>是读峰值还是写峰值（CPU、ops&#x2F;s 按 insert &#x2F; update &#x2F; query 分开看，再看连接数、慢查询）。</li></ul><p>产出：时间窗 + 峰值曲线截图。后续对比必须使用<strong>相同面板、相同时间跨度、相同聚合粒度</strong>。</p><h2 id="2-分析流量模型"><a href="#2-分析流量模型" class="headerlink" title="2. 分析流量模型"></a>2. 分析流量模型</h2><h3 id="2-1-定位写入入口"><a href="#2-1-定位写入入口" class="headerlink" title="2.1 定位写入入口"></a>2.1 定位写入入口</h3><p>拿峰值时间窗去对照各服务的调用量和定时任务调度时间，找到大量写入的来源。</p><p>本例中，直接定位到生产环境 <code>cronjob service</code> 的某个定时任务。</p><h3 id="2-2-通过代码拆分写入路径"><a href="#2-2-通过代码拆分写入路径" class="headerlink" title="2.2 通过代码拆分写入路径"></a>2.2 通过代码拆分写入路径</h3><p>只读调用方的代码，找出<strong>所有最终写入中间件的入口</strong>。对每条路径标注：</p><table><thead><tr><th>项目</th><th>含义</th></tr></thead><tbody><tr><td>触发方式</td><td>直接调用 &#x2F; MQ &#x2F; 线程池 &#x2F; 批处理</td></tr><tr><td>输入数据量</td><td>每个业务单元（下文称”单元”）的输入条数</td></tr><tr><td>写入数据量</td><td>最终到达中间件的条数</td></tr><tr><td>放大倍数</td><td>写入数据量 ÷ 输入数据量</td></tr><tr><td>并发度</td><td>线程池大小、MQ 消费并发、批大小</td></tr></tbody></table><p>本例中该定时任务有两条写入路径：</p><ul><li><strong>路径 ①：同步直写。</strong> 查询外部服务，直接调接口写入 Mongo。每个单元约几十条数据。</li><li><strong>路径 ②：MQ 异步批量。</strong> 先发送 MQ，再由 MQ 消费线程池批量查询外部数据，最后批量写入。每个单元有几十个原始数据，每个原始数据查回成百上千条，数据被成倍放大。</li></ul><h3 id="2-3-流量模型图"><a href="#2-3-流量模型图" class="headerlink" title="2.3 流量模型图"></a>2.3 流量模型图</h3><p><img src="/img/20261211-peak-02-traffic.png" alt="流量模型图"></p><h3 id="2-4-数据量与放大倍数对比"><a href="#2-4-数据量与放大倍数对比" class="headerlink" title="2.4 数据量与放大倍数对比"></a>2.4 数据量与放大倍数对比</h3><p><img src="/img/20261211-peak-03-amp.png" alt="数据量与放大倍数对比"></p><blockquote><p>图中的数量级仅表示量级关系，实际分析时用监控和代码得到的真实数值替换。</p></blockquote><h3 id="2-5-结论"><a href="#2-5-结论" class="headerlink" title="2.5 结论"></a>2.5 结论</h3><p>回答三个问题：</p><ol><li>哪条路径贡献了峰值的大头？（通常是”放大倍数高 + 并发不受控”的那条，本例是路径 ②）</li><li>它为什么会放大？（一个输入对应成百上千条输出，且由线程池并发批量写入）</li><li>另一条路径是否值得处理？（放大倍数低，通常不是主因）</li></ol><h2 id="3-精准限流"><a href="#3-精准限流" class="headerlink" title="3. 精准限流"></a>3. 精准限流</h2><table><thead><tr><th>原则</th><th>说明</th></tr></thead><tbody><tr><td>不丢数据</td><td>优先限流可以延迟的环节（本例选择限流 MQ 发送），而不是丢弃请求或拒绝写入</td></tr><tr><td>打在放大源上</td><td>限流点放在放大倍数最大的路径入口，不是笼统限制整个任务</td></tr><tr><td>路径拆分</td><td>两条路径在代码、队列、线程池、限流参数上明确拆开，互不影响，便于单独调参</td></tr><tr><td>只控调用方</td><td>通过发送速率、消费并发、批大小、批间隔控制，不依赖修改中间件</td></tr></tbody></table><p>治理后的结构：</p><p><img src="/img/20261211-peak-04-after.png" alt="限流治理后的结构"></p><p>限流参数要有依据：</p><ul><li>目标写入速率 &#x3D; 中间件可承受的 ops&#x2F;s × 安全系数；</li><li>据此反推发送速率、并发度、批大小；</li><li>评估限流后任务总耗时是否仍能在下一个调度周期前完成。</li></ul><h2 id="4-发布后验证"><a href="#4-发布后验证" class="headerlink" title="4. 发布后验证"></a>4. 发布后验证</h2><p>服务发布到生产后：</p><ol><li>在<strong>同一调度时间窗</strong>再次通过 Grafana 拉取监控；</li><li>绘制<strong>前后对比图</strong>：相同面板、相同时间跨度、相同坐标轴，标注告警阈值线（80%）和发布时间；</li><li>确认<strong>数据未丢</strong>（写入总量、业务结果一致）、任务总耗时可接受、MQ 无失控积压；</li><li>未达标则回到第 3 步调整参数，而不是直接放宽阈值。</li></ol><h2 id="5-分析报告模板"><a href="#5-分析报告模板" class="headerlink" title="5. 分析报告模板"></a>5. 分析报告模板</h2><figure class="highlight markdown"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br></pre></td><td class="code"><pre><code class="hljs markdown"><span class="hljs-section"># &lt;中间件&gt; 峰值分析</span><br><br><span class="hljs-section">## 1. 现场</span><br><span class="hljs-bullet">-</span> 告警：&lt;指标 &gt; 阈值&gt;，时间窗 &lt;起~止&gt;，持续 &lt;时长&gt;，是否周期性：&lt;是/否&gt;<br><span class="hljs-bullet">-</span> Grafana 截图：&lt;…&gt;<br><br><span class="hljs-section">## 2. 流量模型</span><br><span class="hljs-bullet">-</span> 来源：&lt;服务 / 定时任务&gt;<br><span class="hljs-bullet">-</span> 路径①：&lt;描述&gt;，输入 <span class="language-xml"><span class="hljs-tag">&lt;<span class="hljs-name">n</span>&gt;</span></span>，写入 <span class="language-xml"><span class="hljs-tag">&lt;<span class="hljs-name">m</span>&gt;</span></span>，放大 <span class="language-xml">&lt;m/n&gt;</span> 倍<br><span class="hljs-bullet">-</span> 路径②：&lt;描述&gt;，输入 <span class="language-xml"><span class="hljs-tag">&lt;<span class="hljs-name">n</span>&gt;</span></span>，写入 <span class="language-xml"><span class="hljs-tag">&lt;<span class="hljs-name">m</span>&gt;</span></span>，放大 <span class="language-xml">&lt;m/n&gt;</span> 倍<br><span class="hljs-bullet">-</span> 主要贡献者：&lt;路径&gt;，原因：&lt;…&gt;<br><span class="hljs-bullet">-</span> 流量模型图：&lt;…&gt;<br><br><span class="hljs-section">## 3. 治理方案</span><br><span class="hljs-bullet">-</span> 限流点：&lt;…&gt;；不丢数据的保证：&lt;…&gt;<br><span class="hljs-bullet">-</span> 路径拆分：&lt;…&gt;<br><span class="hljs-bullet">-</span> 参数：&lt;发送速率 / 并发 / 批大小&gt;，预期峰值：&lt;…&gt;，预期总耗时：&lt;…&gt;<br><br><span class="hljs-section">## 4. 验证</span><br><span class="hljs-bullet">-</span> 发布时间：&lt;…&gt;<br><span class="hljs-bullet">-</span> 前后对比图：&lt;…&gt;<br><span class="hljs-bullet">-</span> 结果：峰值 &lt;前&gt; → &lt;后&gt;，数据完整性：&lt;…&gt;<br></code></pre></td></tr></table></figure><h2 id="注意事项"><a href="#注意事项" class="headerlink" title="注意事项"></a>注意事项</h2><ul><li>先有证据（Grafana + 代码），再下结论，不凭经验猜来源。</li><li>未确认的数字写”待确认”，估算值要标明是估算。</li><li>对比图口径不一致等于无效验证。</li></ul>]]></content>
+    
+    
+    <categories>
+      
+      <category>AI 专栏</category>
+      
+    </categories>
+    
+    
+    <tags>
+      
+      <tag>MongoDB</tag>
+      
+      <tag>中间件</tag>
+      
+      <tag>限流</tag>
+      
+      <tag>性能分析</tag>
+      
+    </tags>
+    
+  </entry>
+  
+  
+  
+  <entry>
     <title>GLM-5.4 试图回答的问题</title>
     <link href="/2026/11/25/20261125-GLM-5.4%20%E8%AF%95%E5%9B%BE%E5%9B%9E%E7%AD%94%E7%9A%84%E9%97%AE%E9%A2%98/"/>
     <url>/2026/11/25/20261125-GLM-5.4%20%E8%AF%95%E5%9B%BE%E5%9B%9E%E7%AD%94%E7%9A%84%E9%97%AE%E9%A2%98/</url>
