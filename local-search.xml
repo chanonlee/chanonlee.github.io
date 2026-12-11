@@ -13,7 +13,7 @@
     
     <categories>
       
-      <category>AI 专栏</category>
+      <category>随手记</category>
       
     </categories>
     
@@ -154,9 +154,9 @@
       
       <tag>LLM</tag>
       
-      <tag>Agent</tag>
-      
       <tag>Java</tag>
+      
+      <tag>Agent</tag>
       
       <tag>Spring AI</tag>
       
@@ -630,11 +630,11 @@
     
     <tags>
       
+      <tag>reading</tag>
+      
       <tag>architecture</tag>
       
       <tag>distributed-systems</tag>
-      
-      <tag>reading</tag>
       
     </tags>
     
@@ -659,11 +659,11 @@
     
     <tags>
       
-      <tag>reading</tag>
-      
       <tag>bitcoin</tag>
       
       <tag>blockchain</tag>
+      
+      <tag>reading</tag>
       
     </tags>
     
